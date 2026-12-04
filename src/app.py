@@ -15,7 +15,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -43,6 +43,26 @@ MAX_NOTE_CHARS = 140
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=256)
+
+
+class EnrichSubmissionRequest(BaseModel):
+    seed_domain: str = Field(..., min_length=3, max_length=255)
+    url_id: Optional[int] = None
+    category_claim: Optional[Literal["judol", "penipuan", "ilegal_lain", "tidak_yakin"]] = None
+    team_name: str = Field(default="", max_length=120)
+    contact_email: str = Field(default="", max_length=160)
+    include_browser: bool = True
+    include_deep_checks: bool = True
+    include_ai: bool = True
+
+
+class UpdateSubmissionRequest(BaseModel):
+    category_claim: Optional[Literal["judol", "penipuan", "ilegal_lain", "tidak_yakin"]] = None
+    team_name: Optional[str] = Field(default=None, max_length=120)
+    contact_email: Optional[str] = Field(default=None, max_length=160)
+    cluster_domains: Optional[list[str]] = None
+    abuse_tickets: Optional[list[dict[str, Any]]] = None
+    status: Optional[Literal["draft", "ready", "submitted"]] = None
 
 
 class ExportNextRequest(BaseModel):
@@ -858,6 +878,197 @@ def create_app(
         if req.url_id is not None and row is None:
             raise HTTPException(status_code=409, detail="URL tidak ditemukan atau sedang dikunci reviewer lain.")
         return {"locked": _attach_signed_url(get_db(), row) if row else None}
+
+    # --- Hackathon 303 Dossier & Submission Endpoints (seed_domain + claims.json + dossier.pdf) ---
+
+    @app.post("/api/submissions/enrich")
+    async def enrich_submission(request: Request, payload: EnrichSubmissionRequest) -> dict[str, Any]:
+        """Kumpulkan bukti read-only + AI Netra untuk 1 seed_domain dan simpan draft dossier."""
+        from src.dossier_builder import build_claims_and_sections, validate_checklist
+        from src.evidence_collector import collect_domain_evidence, normalize_seed_domain
+
+        try:
+            seed_domain = normalize_seed_domain(payload.seed_domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        reviewer = _effective_reviewer(request)
+        evidence = await collect_domain_evidence(
+            seed_domain,
+            include_browser=payload.include_browser,
+            include_deep_checks=payload.include_deep_checks,
+            include_ai=payload.include_ai,
+            ai_client=ai_client,
+        )
+
+        sub_code = f"SUB-{int(time.time() * 1000) % 1_000_000:06d}"
+        draft: dict[str, Any] = {
+            "submission_code": sub_code,
+            "url_id": payload.url_id,
+            "seed_domain": seed_domain,
+            "category_claim": payload.category_claim or (evidence.get("ai_analysis") or {}).get("category_claim") or "judol",
+            "found_at": evidence["found_at"],
+            "team_name": payload.team_name.strip(),
+            "contact_email": payload.contact_email.strip(),
+            "evidence_json": evidence,
+            "cluster_domains": list(evidence.get("cluster_domains") or []),
+            "abuse_tickets": [],
+            "status": "draft",
+            "created_by": reviewer,
+        }
+        claims_doc, sections, score_info = build_claims_and_sections(draft)
+        draft["claims_json"] = claims_doc
+        draft["category_claim"] = claims_doc["category_claim"]
+        draft["raw_score"] = score_info["raw_score"]
+        draft["capped_score"] = score_info["capped_score"]
+
+        saved = await asyncio.to_thread(get_db().create_submission, draft)
+        checklist = validate_checklist(saved, claims_doc)
+        return {
+            "submission": saved,
+            "claims": claims_doc,
+            "score": score_info,
+            "checklist": checklist,
+            "page_count": 2 + len(sections),
+        }
+
+    @app.get("/api/submissions")
+    def list_submissions_api(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
+        """Ambil daftar dossier/submission Hackathon 303 beserta checklist & skornya."""
+        from src.dossier_builder import build_claims_and_sections, validate_checklist
+
+        rows = get_db().list_submissions(limit=limit)
+        enriched: list[dict[str, Any]] = []
+        for row in rows:
+            claims_doc, sections, score_info = build_claims_and_sections(row)
+            enriched.append(
+                {
+                    **row,
+                    "claims_json": claims_doc,
+                    "score": score_info,
+                    "checklist": validate_checklist(row, claims_doc),
+                    "page_count": 2 + len(sections),
+                }
+            )
+        return {"submissions": enriched}
+
+    @app.patch("/api/submissions/{submission_id}")
+    def update_submission_api(submission_id: int, payload: UpdateSubmissionRequest) -> dict[str, Any]:
+        """Perbarui metadata, tiket abuse, klaster, atau status submission."""
+        from src.dossier_builder import build_claims_and_sections, validate_checklist
+
+        cur_db = get_db()
+        existing = cur_db.get_submission(submission_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Submission #{submission_id} tidak ditemukan.")
+
+        merged = dict(existing)
+        updates: dict[str, Any] = {}
+        if payload.category_claim is not None:
+            merged["category_claim"] = payload.category_claim
+            updates["category_claim"] = payload.category_claim
+        if payload.team_name is not None:
+            merged["team_name"] = payload.team_name.strip()
+            updates["team_name"] = payload.team_name.strip()
+        if payload.contact_email is not None:
+            merged["contact_email"] = payload.contact_email.strip()
+            updates["contact_email"] = payload.contact_email.strip()
+        if payload.cluster_domains is not None:
+            merged["cluster_domains"] = payload.cluster_domains
+            updates["cluster_domains"] = payload.cluster_domains
+        if payload.abuse_tickets is not None:
+            merged["abuse_tickets"] = payload.abuse_tickets
+            updates["abuse_tickets"] = payload.abuse_tickets
+        if payload.status is not None:
+            merged["status"] = payload.status
+            updates["status"] = payload.status
+            if payload.status == "submitted":
+                updates["submitted_at"] = datetime.now(timezone.utc).isoformat()
+
+        claims_doc, sections, score_info = build_claims_and_sections(merged)
+        updates["claims_json"] = claims_doc
+        updates["raw_score"] = score_info["raw_score"]
+        updates["capped_score"] = score_info["capped_score"]
+
+        saved = cur_db.update_submission(submission_id, updates) or merged
+        return {
+            "submission": saved,
+            "claims": claims_doc,
+            "score": score_info,
+            "checklist": validate_checklist(saved, claims_doc),
+            "page_count": 2 + len(sections),
+        }
+
+    @app.get("/api/submissions/{submission_id}/claims.json")
+    def download_submission_claims(submission_id: int) -> Response:
+        """Unduh berkas claims.json siap submit."""
+        import json as _json
+        from src.dossier_builder import build_claims_and_sections
+
+        row = get_db().get_submission(submission_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Submission #{submission_id} tidak ditemukan.")
+        claims_doc, _, _ = build_claims_and_sections(row)
+        body = _json.dumps(claims_doc, indent=2, ensure_ascii=False).encode("utf-8")
+        fname = f"{claims_doc['submission_id']}_{claims_doc['seed_domain']}_claims.json"
+        return Response(
+            content=body,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    @app.get("/api/submissions/{submission_id}/dossier.pdf")
+    async def download_submission_pdf(submission_id: int) -> Response:
+        """Render dan unduh dossier.pdf (text-layer via Playwright Chromium, <= 25 MB)."""
+        from src.dossier_builder import build_claims_and_sections, render_dossier_html, render_dossier_pdf
+
+        row = await asyncio.to_thread(get_db().get_submission, submission_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Submission #{submission_id} tidak ditemukan.")
+        claims_doc, sections, score_info = build_claims_and_sections(row)
+        html_doc = render_dossier_html(row, claims_doc, sections, score_info)
+        try:
+            pdf_bytes = await render_dossier_pdf(html_doc)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Gagal merender PDF: {exc}") from exc
+        fname = f"{claims_doc['submission_id']}_{claims_doc['seed_domain']}_dossier.pdf"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    @app.get("/api/submissions/{submission_id}/bundle.zip")
+    async def download_submission_bundle(submission_id: int) -> Response:
+        """Unduh paket lengkap 3 artefak (claims.json + dossier.pdf + seed-metadata.txt)."""
+        from src.dossier_builder import (
+            build_claims_and_sections,
+            build_submission_zip,
+            render_dossier_html,
+            render_dossier_pdf,
+        )
+
+        row = await asyncio.to_thread(get_db().get_submission, submission_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Submission #{submission_id} tidak ditemukan.")
+        claims_doc, sections, score_info = build_claims_and_sections(row)
+        html_doc = render_dossier_html(row, claims_doc, sections, score_info)
+        try:
+            pdf_bytes = await render_dossier_pdf(html_doc)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Gagal merender PDF: {exc}") from exc
+        zip_bytes = build_submission_zip(
+            claims_doc["seed_domain"],
+            claims_doc["submission_id"],
+            claims_doc,
+            pdf_bytes,
+        )
+        fname = f"{claims_doc['submission_id']}_{claims_doc['seed_domain']}.zip"
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
 
     return app
 

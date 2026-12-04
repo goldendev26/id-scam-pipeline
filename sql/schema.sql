@@ -205,3 +205,30 @@ CREATE TABLE IF NOT EXISTS public.users (
 );
 
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+
+-- Tabel submission / dossier Hackathon 303 (1 seed_domain + claims.json + dossier.pdf).
+CREATE TABLE IF NOT EXISTS public.submissions (
+    id BIGSERIAL PRIMARY KEY,
+    submission_code TEXT NOT NULL UNIQUE,
+    url_id BIGINT REFERENCES public.urls(id) ON DELETE SET NULL,
+    seed_domain TEXT NOT NULL,
+    category_claim TEXT NOT NULL DEFAULT 'judol',
+    found_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    team_name TEXT NOT NULL DEFAULT '',
+    contact_email TEXT NOT NULL DEFAULT '',
+    claims_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    evidence_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    cluster_domains TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    abuse_tickets JSONB NOT NULL DEFAULT '[]'::jsonb,
+    raw_score INTEGER NOT NULL DEFAULT 0,
+    capped_score INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'draft',
+    submitted_at TIMESTAMPTZ,
+    created_by TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_submissions_seed_domain ON public.submissions (seed_domain);
+CREATE INDEX IF NOT EXISTS idx_submissions_status ON public.submissions (status);
+ALTER TABLE public.submissions ENABLE ROW LEVEL SECURITY;

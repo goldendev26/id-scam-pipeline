@@ -508,6 +508,7 @@
                   <span class="kbd">X</span><span data-i18n="btnSkip">Lewati</span>
                 </button>
               </div>
+              <button id="btnInspMakeDossier" type="button" class="btn btn-secondary btn-sm btn-block" data-i18n="btnMakeDossier">Buat Dossier 303 (PDF + JSON)</button>
             </div>
 
             <details class="text-collapse">
@@ -521,7 +522,52 @@
 
     <!-- ==================== TAB 3: EKSPOR & LAPOR ==================== -->
     <section class="tab-panel" id="panelExport" data-panel="export" role="tabpanel" hidden>
-      <div class="surface-card export-hero">
+      <!-- Hackathon 303 Dossier Builder (1 seed_domain + claims.json + dossier.pdf) -->
+      <div class="surface-card dossier-builder" aria-label="Dossier Builder Hackathon 303">
+        <div class="panel-head" style="margin-bottom:12px;">
+          <div>
+            <h2 class="hero-title" style="font-size:16px;margin-bottom:3px;" data-i18n="dossierTitle">Dossier Hackathon 303 (1 Domain = Metadata + JSON + PDF)</h2>
+            <p class="panel-sub" data-i18n="dossierSub">Kumpulkan bukti pasif, analisis AI Netra, lalu unduh paket siap submit (cap 20 poin/klaster, jeda 5 menit).</p>
+          </div>
+          <span id="submitCooldownBadge" class="badge-neutral tabular" data-i18n="cooldownReady">Siap Submit</span>
+        </div>
+
+        <div class="dossier-form-grid">
+          <label class="dossier-field">
+            <span data-i18n="seedDomainLabel">Seed Domain</span>
+            <input id="dossierSeedInput" type="text" class="mono" placeholder="contoh-slot123.xyz" />
+          </label>
+          <label class="dossier-field">
+            <span data-i18n="catClaimLabel">Kategori Klaim</span>
+            <select id="dossierCatSelect">
+              <option value="judol">judol</option>
+              <option value="penipuan">penipuan</option>
+              <option value="ilegal_lain">ilegal_lain</option>
+              <option value="tidak_yakin">tidak_yakin</option>
+            </select>
+          </label>
+          <label class="dossier-field">
+            <span data-i18n="teamNameLabel">Nama Tim</span>
+            <input id="dossierTeamInput" type="text" placeholder="Nama Tim Anda" />
+          </label>
+          <label class="dossier-field">
+            <span data-i18n="contactEmailLabel">Email Ketua</span>
+            <input id="dossierContactInput" type="text" placeholder="ketua@example.com" />
+          </label>
+        </div>
+
+        <div class="dossier-form-foot">
+          <span id="statusDossier" class="section-sub"></span>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="btnRefreshSubmissions" type="button" class="btn btn-ghost btn-sm" data-i18n="refreshBtn">Muat Ulang</button>
+            <button id="btnEnrichDossier" type="button" class="btn btn-primary btn-md" data-i18n="btnEnrichDossier">Kumpulkan Bukti &amp; Buat Dossier</button>
+          </div>
+        </div>
+
+        <div id="submissionsList" class="submissions-list"></div>
+      </div>
+
+      <div class="surface-card export-hero" style="margin-top: 20px;">
         <div class="export-hero-main">
           <h2 class="hero-title" data-i18n="exportHeroTitle">Ekspor Batch &amp; Pelaporan</h2>
           <p class="hero-desc" data-i18n="exportHeroDesc">Tautan yang disetujui masuk ke daftar Siap Ekspor. Buat batch baru berisi 20 tautan, lalu salin atau kirim otomatis ke portal target.</p>

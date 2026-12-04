@@ -3,20 +3,64 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any, Optional, Sequence
 
 from src.db import SupabaseDB, load_dotenv
 
 VALID_CATEGORIES = ("judol", "pinjol", "phishing", "scam", "benign", "unsure")
+HACKATHON_CATEGORIES = ("judol", "penipuan", "ilegal_lain", "tidak_yakin")
 MAX_REASON_LEN = 140
 DEFAULT_BATCH_SIZE = 30
-DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
-DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.netra.sh/v1"
+DEFAULT_DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash:uncensored"
+NETRA_RPM_LIMIT = 28  # Safe ceiling under official 30 RPM Netra Runtime limit
+
+_RATE_LOCK = threading.Lock()
+_REQUEST_TIMESTAMPS: deque[float] = deque()
+
+
+def _acquire_netra_rate_slot(max_rpm: int = NETRA_RPM_LIMIT) -> None:
+    """Enforce <= 30 RPM sliding-window rate limit for Netra Runtime API keys."""
+    if max_rpm <= 0:
+        return
+    while True:
+        with _RATE_LOCK:
+            now = time.monotonic()
+            while _REQUEST_TIMESTAMPS and (now - _REQUEST_TIMESTAMPS[0]) >= 60.0:
+                _REQUEST_TIMESTAMPS.popleft()
+            if len(_REQUEST_TIMESTAMPS) < max_rpm:
+                _REQUEST_TIMESTAMPS.append(now)
+                return
+            wait_s = max(0.2, 60.0 - (now - _REQUEST_TIMESTAMPS[0]) + 0.05)
+        time.sleep(min(wait_s, 5.0))
+
+
+def map_to_hackathon_category(category: Optional[str]) -> str:
+    """Map internal triage category to official Hackathon 303 category_claim."""
+    cat = str(category or "").strip().lower()
+    if cat in HACKATHON_CATEGORIES:
+        return cat
+    if cat == "judol":
+        return "judol"
+    if cat in ("phishing", "scam", "pinjol"):
+        return "penipuan"
+    return "tidak_yakin"
+
+
+def get_ai_used_label(model: Optional[str] = None, base_url: Optional[str] = None) -> str:
+    """Build standard `ai_used` provenance string for claims.json."""
+    m = (model or os.getenv("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL)).strip() or DEFAULT_DEEPSEEK_MODEL
+    b = (base_url or os.getenv("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL)).strip() or DEFAULT_DEEPSEEK_BASE_URL
+    host = re.sub(r"^https?://", "", b).split("/", 1)[0]
+    return f"{m} via {host}"
 
 _SYSTEM_PROMPT = (
     "Kamu adalah analis keamanan siber Indonesia untuk hackathon pemberantasan situs ilegal. "
@@ -139,18 +183,55 @@ def create_deepseek_client(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Any:
-    """Create an openai.OpenAI client pointed at DeepSeek's OpenAI-compatible API."""
+    """Create an openai.OpenAI client pointed at Netra Runtime / DeepSeek OpenAI-compatible API."""
     load_dotenv()
-    resolved_key = (api_key or os.getenv("DEEPSEEK_API_KEY", "")).strip()
+    resolved_key = (
+        api_key
+        or os.getenv("NETRA_API_KEY", "")
+        or os.getenv("DEEPSEEK_API_KEY", "")
+    ).strip()
     resolved_url = (base_url or os.getenv("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL)).strip()
-    if not resolved_key or "your-deepseek" in resolved_key:
+    if not resolved_key or "your-deepseek" in resolved_key or "your-netra" in resolved_key:
         raise RuntimeError(
-            "DEEPSEEK_API_KEY belum diset. Isi .env atau gunakan mode fallback: "
+            "NETRA_API_KEY / DEEPSEEK_API_KEY belum diset. Isi .env atau gunakan mode fallback: "
             "python -m src.ai_triage export-prompts"
         )
     from openai import OpenAI
 
     return OpenAI(api_key=resolved_key, base_url=resolved_url)
+
+
+def _chat_completion_with_retry(
+    sdk_client: Any,
+    *,
+    model: str,
+    messages: list[dict[str, str]],
+    max_retries: int = 3,
+    enforce_rate_limit: bool = True,
+) -> str:
+    """Call chat completions with Netra 30 RPM rate limiting and HTTP 429 retry backoff."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_retries):
+        if enforce_rate_limit:
+            _acquire_netra_rate_slot()
+        try:
+            resp = sdk_client.chat.completions.create(
+                model=model,
+                temperature=0.0,
+                response_format={"type": "json_object"},
+                messages=messages,
+            )
+            return resp.choices[0].message.content or ""
+        except Exception as exc:
+            last_exc = exc
+            status_code = getattr(exc, "status_code", None)
+            if status_code == 429 or "429" in str(exc):
+                time.sleep(min(2.0 * (attempt + 1), 8.0))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return ""
 
 
 def triage_site(
@@ -162,7 +243,7 @@ def triage_site(
     model: Optional[str] = None,
     url_id: Optional[int] = None,
 ) -> TriageResult:
-    """Classify one site via DeepSeek openai SDK and return strict TriageResult."""
+    """Classify one site via Netra / DeepSeek openai SDK and return strict TriageResult."""
     load_dotenv()
     sdk_client = client or create_deepseek_client()
     chosen_model = model or os.getenv("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL)
@@ -172,16 +253,15 @@ def triage_site(
         "page_title": (page_title or "")[:200],
         "clean_text": (clean_text or "")[:2000],
     }
-    resp = sdk_client.chat.completions.create(
+    content = _chat_completion_with_retry(
+        sdk_client,
         model=chosen_model,
-        temperature=0.0,
-        response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ],
+        enforce_rate_limit=(client is None),
     )
-    content = resp.choices[0].message.content or ""
     parsed = _extract_json_payload(content)
     if not isinstance(parsed, dict):
         raise ValueError("Output DeepSeek untuk triage tunggal harus berupa JSON object.")
@@ -190,6 +270,55 @@ def triage_site(
         default_url_id=url_id,
         default_normalized_url=normalized_url,
     )
+
+
+_DOSSIER_AI_SYSTEM = (
+    "Kamu adalah analis investigasi situs ilegal Indonesia untuk Hackathon 303. "
+    "Berdasarkan data mentah situs, susun ringkasan faktual 3-4 kalimat Bahasa Indonesia "
+    "(tanpa mengarang bukti yang tidak ada di input), tentukan category_claim "
+    "(judol | penipuan | ilegal_lain | tidak_yakin), dan ekstrak elemen pembayaran bila ada di teks deposit. "
+    "Balas HANYA JSON valid: "
+    '{"category_claim":"judol","summary":"...","gambling_elements":{"keywords":[],"has_rtp":false,"has_deposit_wd":false,"togel_markets":[]},'
+    '"payment_findings":[{"method":"Bank|E-wallet|QRIS|VA","detail":"...","account_name":"...","note":"..."}]}'
+)
+
+
+def analyze_dossier_with_ai(
+    seed_domain: str,
+    *,
+    page_title: str = "",
+    clean_text: str = "",
+    deposit_text: str = "",
+    cluster_domains: Sequence[str] = (),
+    client: Optional[Any] = None,
+    model: Optional[str] = None,
+) -> dict[str, Any]:
+    """Use Netra DeepSeek Uncensored to draft dossier summary & extract payment/gambling fields."""
+    load_dotenv()
+    sdk_client = client or create_deepseek_client()
+    chosen_model = model or os.getenv("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL)
+    payload = {
+        "seed_domain": seed_domain,
+        "page_title": (page_title or "")[:250],
+        "home_text": (clean_text or "")[:2000],
+        "deposit_text": (deposit_text or "")[:2000],
+        "cluster_domains": list(cluster_domains)[:15],
+    }
+    content = _chat_completion_with_retry(
+        sdk_client,
+        model=chosen_model,
+        messages=[
+            {"role": "system", "content": _DOSSIER_AI_SYSTEM},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+        enforce_rate_limit=(client is None),
+    )
+    parsed = _extract_json_payload(content)
+    if not isinstance(parsed, dict):
+        raise ValueError("Respons AI dossier harus berupa JSON object.")
+    parsed["category_claim"] = map_to_hackathon_category(parsed.get("category_claim"))
+    parsed["ai_used"] = get_ai_used_label(model=chosen_model)
+    return parsed
 
 
 def export_batch_prompts(

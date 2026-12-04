@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
 import os
@@ -102,6 +103,87 @@ class VerifyResult:
             "error_detail": self.error_detail,
             "elapsed_ms": self.elapsed_ms,
         }
+
+
+WIB_TZ = timezone(timedelta(hours=7))
+
+
+def add_url_timestamp_bar(
+    img_bytes: bytes,
+    url: str,
+    *,
+    captured_at: Optional[datetime] = None,
+    quality: int = DEFAULT_JPEG_QUALITY,
+) -> bytes:
+    """Prepend a crisp browser-style URL + WIB timestamp bar above a screenshot via Pillow.
+
+    Never modifies target DOM and never obscures any pixel of the captured webpage.
+    Returns original bytes unchanged if input is not a decodable image (e.g. unit-test mocks).
+    """
+    if not img_bytes:
+        return img_bytes
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:  # pragma: no cover
+        return img_bytes
+
+    try:
+        with Image.open(BytesIO(img_bytes)) as src_img:
+            rgb = src_img.convert("RGB")
+            w, h = rgb.size
+    except Exception:
+        return img_bytes
+
+    bar_h = 38
+    canvas = Image.new("RGB", (w, h + bar_h), color=(17, 24, 39))
+    canvas.paste(rgb, (0, bar_h))
+
+    draw = ImageDraw.Draw(canvas)
+    # Subtle divider line between address bar and webpage
+    draw.line([(0, bar_h - 1), (w, bar_h - 1)], fill=(51, 65, 85), width=1)
+
+    font = None
+    for font_name in (
+        "DejaVuSansMono.ttf",
+        "DejaVuSans.ttf",
+        "consola.ttf",
+        "arial.ttf",
+    ):
+        try:
+            font = ImageFont.truetype(font_name, 13)
+            break
+        except Exception:
+            continue
+    if font is None:
+        font = ImageFont.load_default()
+
+    ts_dt = (captured_at or datetime.now(WIB_TZ)).astimezone(WIB_TZ)
+    ts_text = ts_dt.strftime("%Y-%m-%d %H:%M:%S WIB")
+
+    clean_url = " ".join(str(url or "").split())
+    max_url_chars = max(32, int((w - 260) / 7.5))
+    if len(clean_url) > max_url_chars:
+        clean_url = clean_url[: max_url_chars - 3] + "..."
+
+    # Address pill background on the left
+    ts_bbox = draw.textbbox((0, 0), ts_text, font=font)
+    ts_w = ts_bbox[2] - ts_bbox[0]
+    ts_x = max(12, w - ts_w - 14)
+
+    pill_right = max(80, ts_x - 14)
+    draw.rounded_rectangle(
+        [(10, 6), (pill_right, bar_h - 7)],
+        radius=6,
+        fill=(30, 41, 59),
+        outline=(51, 65, 85),
+        width=1,
+    )
+    draw.text((18, 11), clean_url, fill=(226, 232, 240), font=font)
+    draw.text((ts_x, 11), ts_text, fill=(52, 211, 153), font=font)
+
+    out = BytesIO()
+    canvas.save(out, format="JPEG", quality=max(30, min(92, quality)), optimize=True)
+    return out.getvalue()
 
 
 def compress_jpeg_to_limit(
@@ -572,8 +654,13 @@ class SafeBrowserVerifier:
                         ),
                         timeout=min(10.0, max(3.0, self.timeout_ms / 1000.0)),
                     )
-                    screenshot = compress_jpeg_to_limit(
+                    stamped_shot = add_url_timestamp_bar(
                         raw_shot,
+                        final_url or raw_url,
+                        quality=self.jpeg_quality,
+                    )
+                    screenshot = compress_jpeg_to_limit(
+                        stamped_shot,
                         max_bytes=self.max_screenshot_bytes,
                         initial_quality=self.jpeg_quality,
                     )

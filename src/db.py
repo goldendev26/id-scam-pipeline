@@ -572,3 +572,71 @@ class SupabaseDB:
         resp.raise_for_status()
         rows = resp.json() if resp.content else []
         return bool(rows)
+
+    # --- Hackathon 303 Submissions / Dossiers (public.submissions) ---
+
+    def create_submission(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Simpan 1 draft/submission Hackathon 303 baru ke public.submissions."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload = {
+            **record,
+            "updated_at": now_iso,
+        }
+        resp = self._client.post(
+            f"{self.base_url}/rest/v1/submissions",
+            headers=self._headers(
+                {
+                    "Content-Type": "application/json",
+                    "Prefer": "return=representation",
+                }
+            ),
+            json=payload,
+        )
+        resp.raise_for_status()
+        rows = resp.json() if resp.content else []
+        return rows[0] if rows else payload
+
+    def list_submissions(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Ambil daftar submission Hackathon 303 terbaru."""
+        resp = self._client.get(
+            f"{self.base_url}/rest/v1/submissions",
+            params={
+                "order": "id.desc",
+                "limit": str(max(1, min(limit, 200))),
+            },
+            headers=self._headers(),
+        )
+        resp.raise_for_status()
+        return resp.json() if resp.content else []
+
+    def get_submission(self, submission_id: int) -> Optional[dict[str, Any]]:
+        """Ambil 1 submission berdasarkan ID."""
+        resp = self._client.get(
+            f"{self.base_url}/rest/v1/submissions",
+            params={"id": f"eq.{submission_id}", "limit": "1"},
+            headers=self._headers(),
+        )
+        resp.raise_for_status()
+        rows = resp.json() if resp.content else []
+        return rows[0] if rows else None
+
+    def update_submission(self, submission_id: int, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Perbarui metadata, klaim, tiket abuse, atau status submission."""
+        payload = {
+            **fields,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        resp = self._client.patch(
+            f"{self.base_url}/rest/v1/submissions",
+            params={"id": f"eq.{submission_id}"},
+            headers=self._headers(
+                {
+                    "Content-Type": "application/json",
+                    "Prefer": "return=representation",
+                }
+            ),
+            json=payload,
+        )
+        resp.raise_for_status()
+        rows = resp.json() if resp.content else []
+        return rows[0] if rows else None

@@ -157,6 +157,15 @@
       toastCopiedClip: "Daftar tautan disalin ke papan klip.",
       toastNoApproved: "Belum ada tautan Siap Ekspor (Setujui situs dulu di tab Review).",
       toastNotePrompt: "Tulis catatan (maks 140 karakter), lalu tekan Enter untuk menyetujui.",
+      btnMakeDossier: "Buat Dossier 303 (PDF + JSON)",
+      dossierTitle: "Dossier Hackathon 303 (1 Domain = Metadata + JSON + PDF)",
+      dossierSub: "Kumpulkan bukti pasif, analisis AI Netra, lalu unduh paket siap submit (cap 20 poin/klaster, jeda 5 menit).",
+      cooldownReady: "Siap Submit",
+      seedDomainLabel: "Seed Domain",
+      catClaimLabel: "Kategori Klaim",
+      teamNameLabel: "Nama Tim",
+      contactEmailLabel: "Email Ketua",
+      btnEnrichDossier: "Kumpulkan Bukti & Buat Dossier",
     },
     en: {
       pageTitle: "id-scam-pipeline — Dashboard",
@@ -309,6 +318,15 @@
       toastCopiedClip: "Links copied to clipboard.",
       toastNoApproved: "No Ready to Export links yet (approve sites in Review first).",
       toastNotePrompt: "Edit note (max 140 chars), then press Enter to Approve.",
+      btnMakeDossier: "Build 303 Dossier (PDF + JSON)",
+      dossierTitle: "Hackathon 303 Dossier (1 Domain = Metadata + JSON + PDF)",
+      dossierSub: "Collect passive evidence, run Netra AI analysis, and download the submission bundle (20-pt cap/cluster, 5-min gap).",
+      cooldownReady: "Ready to Submit",
+      seedDomainLabel: "Seed Domain",
+      catClaimLabel: "Category Claim",
+      teamNameLabel: "Team Name",
+      contactEmailLabel: "Lead Email",
+      btnEnrichDossier: "Collect Evidence & Build Dossier",
     },
   };
 
@@ -1846,8 +1864,222 @@
     }
   });
 
+  /* Hackathon 303 Dossier Builder */
+  const dossierEls = {
+    seed: document.getElementById("dossierSeedInput"),
+    cat: document.getElementById("dossierCatSelect"),
+    team: document.getElementById("dossierTeamInput"),
+    contact: document.getElementById("dossierContactInput"),
+    status: document.getElementById("statusDossier"),
+    list: document.getElementById("submissionsList"),
+    btnEnrich: document.getElementById("btnEnrichDossier"),
+    btnRefresh: document.getElementById("btnRefreshSubmissions"),
+    cooldown: document.getElementById("submitCooldownBadge"),
+  };
+
+  if (dossierEls.team) {
+    dossierEls.team.value = localStorage.getItem("h303_team") || "";
+    dossierEls.team.addEventListener("change", () => localStorage.setItem("h303_team", dossierEls.team.value.trim()));
+  }
+  if (dossierEls.contact) {
+    dossierEls.contact.value = localStorage.getItem("h303_contact") || "";
+    dossierEls.contact.addEventListener("change", () => localStorage.setItem("h303_contact", dossierEls.contact.value.trim()));
+  }
+
+  let cooldownTimer = null;
+  function updateCooldownBadge() {
+    if (!dossierEls.cooldown) return;
+    const until = Number(localStorage.getItem("h303_cooldown_until") || 0);
+    const remSec = Math.ceil((until - Date.now()) / 1000);
+    if (remSec <= 0) {
+      dossierEls.cooldown.textContent = t("cooldownReady");
+      dossierEls.cooldown.className = "badge-neutral tabular";
+      clearInterval(cooldownTimer);
+      cooldownTimer = null;
+      return;
+    }
+    const mm = String(Math.floor(remSec / 60)).padStart(2, "0");
+    const ss = String(remSec % 60).padStart(2, "0");
+    dossierEls.cooldown.textContent = state.lang === "en" ? `Wait ${mm}:${ss}` : `Jeda ${mm}:${ss}`;
+    dossierEls.cooldown.className = "st-pill st-exported tabular";
+  }
+  function startSubmitCooldown() {
+    localStorage.setItem("h303_cooldown_until", String(Date.now() + 5 * 60 * 1000));
+    clearInterval(cooldownTimer);
+    updateCooldownBadge();
+    cooldownTimer = setInterval(updateCooldownBadge, 1000);
+  }
+  updateCooldownBadge();
+  if (Number(localStorage.getItem("h303_cooldown_until") || 0) > Date.now()) {
+    cooldownTimer = setInterval(updateCooldownBadge, 1000);
+  }
+
+  let submissionsCache = [];
+
+  function renderSubmissions() {
+    if (!dossierEls.list) return;
+    if (!submissionsCache.length) {
+      dossierEls.list.innerHTML = `<div style="padding:16px;text-align:center;color:var(--ink-3);font-size:12px;">Belum ada dossier. Masukkan <strong>seed_domain</strong> di atas atau klik <strong>Buat Dossier 303</strong> dari tab Review.</div>`;
+      return;
+    }
+    dossierEls.list.innerHTML = submissionsCache.map((s) => {
+      const score = s.score || { raw_score: s.raw_score || 0, capped_score: s.capped_score || 0, cap: 20 };
+      const checks = (s.checklist || []).map((c) => `
+        <span class="chk-pill ${c.ok ? "chk-ok" : "chk-warn"}" title="${escapeHtml(c.label)}">${c.ok ? "✓" : "!"} ${escapeHtml(c.key)}</span>
+      `).join("");
+      const stCls = s.status === "submitted" ? "st-submitted" : "st-exported";
+      const claimCount = (s.claims_json?.claims || []).length;
+      return `
+        <div class="sub-card" data-sub-id="${s.id}">
+          <div class="sub-top">
+            <div class="sub-meta">
+              <strong class="mono">${escapeHtml(s.submission_code)}</strong>
+              <span class="url-text">${escapeHtml(s.seed_domain)}</span>
+              <span class="badge-neutral">${escapeHtml(s.category_claim)}</span>
+              <span class="st-pill ${stCls}">${escapeHtml(s.status)}</span>
+              <span class="badge-neutral tabular" title="Total klaim: ${score.raw_score} · Cap 20/klaster">Skor: <strong>${score.capped_score}/20</strong> (${claimCount} klaim · ${s.page_count || 3} hal)</span>
+            </div>
+            <div class="sub-actions">
+              <button type="button" class="btn btn-secondary btn-sm" data-sub-copy="${s.id}">Salin Metadata</button>
+              <a class="btn btn-secondary btn-sm" href="/api/submissions/${s.id}/claims.json" download>claims.json</a>
+              <a class="btn btn-secondary btn-sm" href="/api/submissions/${s.id}/dossier.pdf" download>dossier.pdf</a>
+              <a class="btn btn-primary btn-sm" href="/api/submissions/${s.id}/bundle.zip" download>Paket .zip</a>
+              <button type="button" class="btn btn-success btn-sm" data-sub-submit="${s.id}">Tandai Submitted</button>
+            </div>
+          </div>
+          <div class="sub-checks">${checks}</div>
+          <form class="ticket-row" data-ticket-form="${s.id}">
+            <select name="item_code" aria-label="Jenis tindakan">
+              <option value="ACT_TICKET">ACT_TICKET (Abuse)</option>
+              <option value="ACT_ADUAN">ACT_ADUAN (Komdigi)</option>
+              <option value="ACT_ACK">ACT_ACK (Balasan)</option>
+            </select>
+            <input name="target" type="text" placeholder="Tujuan (mis. Namecheap / Komdigi)" style="flex:1;min-width:140px;" />
+            <input name="ref_id" type="text" class="mono" placeholder="Nomor Tiket / Aduan asli" required style="flex:1;min-width:140px;" />
+            <button type="submit" class="btn btn-secondary btn-sm">+ Tambah Tiket</button>
+          </form>
+        </div>
+      `;
+    }).join("");
+  }
+
+  async function loadSubmissions() {
+    if (!dossierEls.list) return;
+    try {
+      const res = await fetch("/api/submissions?limit=30");
+      if (!res.ok) return;
+      const data = await res.json();
+      submissionsCache = data.submissions || [];
+      renderSubmissions();
+    } catch (_) {}
+  }
+
+  async function runEnrichDossier() {
+    if (!dossierEls.seed || !dossierEls.btnEnrich) return;
+    const rawDomain = dossierEls.seed.value.trim();
+    if (!rawDomain) {
+      showToast("Masukkan seed_domain terlebih dahulu.");
+      return;
+    }
+    dossierEls.btnEnrich.disabled = true;
+    if (dossierEls.status) dossierEls.status.textContent = "Mengumpulkan bukti (DNS, RDAP, crt.sh, screenshot + timestamp WIB, AI Netra)...";
+    try {
+      const { res, data } = await postJson("/api/submissions/enrich", {
+        seed_domain: rawDomain,
+        category_claim: dossierEls.cat ? dossierEls.cat.value : "judol",
+        team_name: dossierEls.team ? dossierEls.team.value.trim() : "",
+        contact_email: dossierEls.contact ? dossierEls.contact.value.trim() : "",
+      });
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      dossierEls.seed.value = "";
+      if (dossierEls.status) {
+        dossierEls.status.textContent = `Dossier ${data.claims.submission_id} siap (${data.score.capped_score}/20 poin, ${data.page_count} halaman).`;
+      }
+      showToast(`Dossier ${data.claims.submission_id} berhasil dibuat!`);
+      await loadSubmissions();
+    } catch (err) {
+      if (dossierEls.status) dossierEls.status.textContent = err.message;
+      showToast(`Gagal membuat dossier: ${err.message}`);
+    } finally {
+      dossierEls.btnEnrich.disabled = false;
+    }
+  }
+
+  if (dossierEls.btnEnrich) dossierEls.btnEnrich.addEventListener("click", runEnrichDossier);
+  if (dossierEls.btnRefresh) dossierEls.btnRefresh.addEventListener("click", loadSubmissions);
+
+  const btnInspMakeDossier = document.getElementById("btnInspMakeDossier");
+  if (btnInspMakeDossier) {
+    btnInspMakeDossier.addEventListener("click", () => {
+      const item = currentItem();
+      if (!item || !dossierEls.seed) return;
+      const raw = item.final_normalized_url || item.normalized_url || "";
+      dossierEls.seed.value = raw.split("/")[0].replace(/^www\./i, "");
+      setActiveTab("export");
+      dossierEls.seed.focus();
+      showToast(`Domain ${dossierEls.seed.value} siap dibuat dossier.`);
+    });
+  }
+
+  if (dossierEls.list) {
+    dossierEls.list.addEventListener("click", async (ev) => {
+      const copyBtn = ev.target.closest("button[data-sub-copy]");
+      if (copyBtn) {
+        const sub = submissionsCache.find((x) => Number(x.id) === Number(copyBtn.dataset.subCopy));
+        if (sub && sub.claims_json) {
+          const c = sub.claims_json;
+          const meta = `seed_domain: ${c.seed_domain}\ncategory_claim: ${c.category_claim}\nfound_at: ${c.found_at}`;
+          await copyText(meta);
+          showToast(`Metadata ${c.seed_domain} disalin.`);
+        }
+        return;
+      }
+      const subBtn = ev.target.closest("button[data-sub-submit]");
+      if (subBtn) {
+        const sid = Number(subBtn.dataset.subSubmit);
+        const res = await fetch(`/api/submissions/${sid}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "submitted" }),
+        });
+        if (res.ok) {
+          startSubmitCooldown();
+          showToast("Submission ditandai submitted. Timer jeda 5 menit dimulai!");
+          await loadSubmissions();
+        }
+      }
+    });
+
+    dossierEls.list.addEventListener("submit", async (ev) => {
+      const form = ev.target.closest("form[data-ticket-form]");
+      if (!form) return;
+      ev.preventDefault();
+      const sid = Number(form.dataset.ticketForm);
+      const sub = submissionsCache.find((x) => Number(x.id) === sid);
+      const fd = new FormData(form);
+      const refId = String(fd.get("ref_id") || "").trim();
+      if (!refId || !sub) return;
+      const tickets = [...(sub.abuse_tickets || []), {
+        item_code: String(fd.get("item_code") || "ACT_TICKET"),
+        target: String(fd.get("target") || "").trim() || "Abuse Desk",
+        ref_id: refId,
+        status: "Terkirim",
+      }];
+      const res = await fetch(`/api/submissions/${sid}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ abuse_tickets: tickets }),
+      });
+      if (res.ok) {
+        showToast(`Tiket ${refId} ditambahkan ke dossier.`);
+        await loadSubmissions();
+      }
+    });
+  }
+
   setActiveTab(state.activeTab);
   applyLanguage(state.lang);
   loadQueue();
   loadBatches();
+  loadSubmissions();
 })();
