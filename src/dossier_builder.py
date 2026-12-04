@@ -12,11 +12,42 @@ from datetime import datetime, timedelta, timezone
 import html as html_lib
 from io import BytesIO
 import json
+import re
 from typing import Any, Optional, Sequence
 import zipfile
 
 from src.ai_triage import HACKATHON_CATEGORIES, map_to_hackathon_category
-from src.evidence_collector import normalize_seed_domain
+from src.evidence_collector import deduplicate_cluster_domains, normalize_seed_domain
+
+_ACC_NUM_RE = re.compile(r"\b\d[\d\s-]{4,18}\d\b")
+_EWALLET_NUM_RE = re.compile(r"\b(?:08|628)\d[\d\s-]{6,13}\b")
+_QRIS_NMID_STRICT_RE = re.compile(r"\bID\d{10,20}\b")
+_VA_PREFIX_STRICT_RE = re.compile(r"\b(?:prefix\s*)?(\d{4,16})\b", re.IGNORECASE)
+_NEGATIVE_PAY_MARKERS = (
+    "tidak menyediakan",
+    "tidak ada nomor",
+    "tanpa nomor",
+    "tidak menampilkan",
+    "hanya status ketersediaan",
+    "detail akun tidak",
+)
+
+
+def _ai_payment_has_verifiable_id(entry: dict[str, Any], kind: str) -> bool:
+    """Require an actual account/phone/NMID/prefix rather than generic payment labels."""
+    detail = str(entry.get("detail") or "")
+    note = str(entry.get("note") or "").lower()
+    if any(neg in note for neg in _NEGATIVE_PAY_MARKERS):
+        return False
+    if kind == "bank":
+        return bool(_ACC_NUM_RE.search(detail))
+    if kind == "ewallet":
+        return bool(_EWALLET_NUM_RE.search(detail) or _ACC_NUM_RE.search(detail))
+    if kind == "qris":
+        return bool(_QRIS_NMID_STRICT_RE.search(detail) or _QRIS_NMID_STRICT_RE.search(str(entry.get("note") or "")))
+    if kind == "va":
+        return bool(_VA_PREFIX_STRICT_RE.search(detail))
+    return False
 
 WIB_TZ = timezone(timedelta(hours=7))
 MAX_PDF_BYTES = 25 * 1024 * 1024
@@ -212,46 +243,56 @@ def build_claims_and_sections(
         page_cursor += 1
         _add_claim("LINK_ALT", p_alt)
 
-    # --- Optional Page: Klaster Operator ---
-    cluster_domains = list(submission.get("cluster_domains") or ev.get("cluster_domains") or [])
+    # --- Optional Page: Klaster Operator (strict eTLD+1 dedup & >=2 strong signal classes) ---
+    raw_cluster = list(submission.get("cluster_domains") or ev.get("cluster_domains") or [])
+    cluster_domains = deduplicate_cluster_domains(raw_cluster, seed_domain)
     strong_classes = list(ev.get("strong_signal_classes") or [])
     all_classes = list(ev.get("signal_classes") or [])
-    if cluster_domains or strong_classes:
+    if cluster_domains and (strong_classes or all_classes):
         p_cluster = page_cursor
         sections.append({"page": p_cluster, "kind": "cluster", "title": "4. Klaster Operator & Sinyal Independen"})
         page_cursor += 1
-        if len(strong_classes) >= 1:
+        if len(strong_classes) >= 1 or len(all_classes) >= 1:
             _add_claim("KLASTER_SIG1", p_cluster)
-        # Handbook rule: >=2 independent signal classes (not weak NS/IP alone)
-        if len(strong_classes) >= 2 or (len(strong_classes) >= 1 and len(all_classes) >= 2):
+        # Handbook rule: >=2 independent strong signal classes (never NS/IP weak signals alone)
+        if len(strong_classes) >= 2:
             _add_claim("KLASTER_SIG2", p_cluster)
-            total_cluster = len(set([seed_domain, *cluster_domains]))
+            total_cluster = 1 + len(cluster_domains)
             if total_cluster >= 3:
                 _add_claim("KLASTER_3", p_cluster)
             if total_cluster >= 10:
                 _add_claim("KLASTER_10", p_cluster)
 
-    # --- Optional Page: Instrumen Pembayaran ---
+    # --- Optional Page: Instrumen Pembayaran (strict: require real account/phone/NMID/VA) ---
     payments = ev.get("payments") or {}
     ai_payments = (ev.get("ai_analysis") or {}).get("payment_findings") or []
-    has_pay = bool(
-        payments.get("banks")
-        or payments.get("ewallets")
-        or payments.get("qris_nmid")
-        or payments.get("va_prefixes")
-        or ai_payments
+    verified_bank = bool(payments.get("banks")) or any(
+        str(p.get("method", "")).lower() == "bank" and _ai_payment_has_verifiable_id(p, "bank")
+        for p in ai_payments
     )
-    if has_pay:
+    verified_ewallet = bool(payments.get("ewallets")) or any(
+        "wallet" in str(p.get("method", "")).lower() and _ai_payment_has_verifiable_id(p, "ewallet")
+        for p in ai_payments
+    )
+    verified_qris = bool(payments.get("qris_nmid")) or any(
+        "qris" in str(p.get("method", "")).lower() and _ai_payment_has_verifiable_id(p, "qris")
+        for p in ai_payments
+    )
+    verified_va = bool(payments.get("va_prefixes")) or any(
+        str(p.get("method", "")).lower() == "va" and _ai_payment_has_verifiable_id(p, "va")
+        for p in ai_payments
+    )
+    if verified_bank or verified_ewallet or verified_qris or verified_va:
         p_pay = page_cursor
         sections.append({"page": p_pay, "kind": "payments", "title": "5. Instrumen Pembayaran (Halaman Deposit Publik)"})
         page_cursor += 1
-        if payments.get("banks") or any(str(p.get("method", "")).lower() == "bank" for p in ai_payments):
+        if verified_bank:
             _add_claim("PAY_BANK", p_pay)
-        if payments.get("ewallets") or any("wallet" in str(p.get("method", "")).lower() for p in ai_payments):
+        if verified_ewallet:
             _add_claim("PAY_EWALLET", p_pay)
-        if payments.get("qris_nmid") or any("qris" in str(p.get("method", "")).lower() for p in ai_payments):
+        if verified_qris:
             _add_claim("PAY_QRIS", p_pay)
-        if payments.get("va_prefixes") or any(str(p.get("method", "")).lower() == "va" for p in ai_payments):
+        if verified_va:
             _add_claim("PAY_VA", p_pay)
 
     # --- Optional Page: Iklan, Pelacak & Klaim Legal ---
@@ -346,8 +387,8 @@ def validate_checklist(
 
     cluster_claimed = any(str(c.get("item_code", "")).startswith("KLASTER_SIG2") or str(c.get("item_code", "")) in ("KLASTER_3", "KLASTER_10") for c in (claims_doc.get("claims") or []))
     strong_cls = ev.get("strong_signal_classes") or []
-    all_cls = ev.get("signal_classes") or []
-    cluster_ok = (not cluster_claimed) or (len(strong_cls) >= 2 or (len(strong_cls) >= 1 and len(all_cls) >= 2))
+    cluster_deduped = deduplicate_cluster_domains(claims_doc.get("cluster_claim") or [], str(claims_doc.get("seed_domain") or ""))
+    cluster_ok = (not cluster_claimed) or (len(strong_cls) >= 2 and len(cluster_deduped) >= 1)
 
     pdf_ok = True if pdf_size_bytes is None else (0 < pdf_size_bytes <= MAX_PDF_BYTES)
 

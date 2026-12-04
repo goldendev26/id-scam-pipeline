@@ -275,8 +275,10 @@ def triage_site(
 _DOSSIER_AI_SYSTEM = (
     "Kamu adalah analis investigasi situs ilegal Indonesia untuk Hackathon 303. "
     "Berdasarkan data mentah situs, susun ringkasan faktual 3-4 kalimat Bahasa Indonesia "
-    "(tanpa mengarang bukti yang tidak ada di input), tentukan category_claim "
-    "(judol | penipuan | ilegal_lain | tidak_yakin), dan ekstrak elemen pembayaran bila ada di teks deposit. "
+    "(tanpa mengarang bukti yang tidak ada di input). "
+    "Untuk category_claim: gunakan `judol` bila situs jelas menawarkan/mempromosikan togel, slot, kasino, taruhan, RTP slot, atau link alternatif judi; "
+    "`penipuan` untuk phishing/scam/pinjol ilegal; `ilegal_lain` untuk konten ilegal lain; dan `tidak_yakin` HANYA bila situs netral/berita/tidak jelas. "
+    "Untuk payment_findings: HANYA masukkan entri bila teks benar-benar memuat nomor rekening, nomor e-wallet 08..., NMID QRIS (ID...), atau prefix VA angka (jangan masukkan jika hanya daftar nama bank tanpa nomor). "
     "Balas HANYA JSON valid: "
     '{"category_claim":"judol","summary":"...","gambling_elements":{"keywords":[],"has_rtp":false,"has_deposit_wd":false,"togel_markets":[]},'
     '"payment_findings":[{"method":"Bank|E-wallet|QRIS|VA","detail":"...","account_name":"...","note":"..."}]}'

@@ -20,11 +20,14 @@ from src.dossier_builder import (
     validate_checklist,
 )
 from src.evidence_collector import (
+    deduplicate_cluster_domains,
+    extract_candidate_links,
     extract_gambling_elements,
     extract_payment_signals,
     extract_trackers,
     favicon_mmh3_hash,
     normalize_seed_domain,
+    strip_www_prefix,
 )
 from src.verify import add_url_timestamp_bar
 
@@ -79,6 +82,26 @@ class TestTimestampBarAndEvidence(unittest.TestCase):
         self.assertEqual(len(pay["ewallets"]), 1)
         self.assertIn("ID2024339812001", pay["qris_nmid"])
         self.assertIn("3901", pay["va_prefixes"])
+
+        # www. stripping must not eat leading 'w' of win88.com, and cluster dedup must group eTLD+1
+        self.assertEqual(strip_www_prefix("win88.com"), "win88.com")
+        self.assertEqual(strip_www_prefix("www.www.coktogelindo.com"), "coktogelindo.com")
+        self.assertEqual(
+            deduplicate_cluster_domains(
+                ["www.coktogelindo.com", "www.www.coktogelindo.com", "m.slot88.my.id", "rtp.slot88.my.id"],
+                "coktogelindo.com",
+            ),
+            ["slot88.my.id"],
+        )
+
+        # Rendered clean_text mirrors (like 234togel.xyz marquee) must be captured without href
+        links = extract_candidate_links(
+            '<a href="https://win88.com/">win</a>',
+            "https://234togel.xyz/",
+            "234togel.xyz",
+            clean_text="Link Alternatif 234Togel : https://234togelgg7.com, https://234togelgg5.com",
+        )
+        self.assertEqual(links["external_mirrors"], ["234togelgg5.com", "234togelgg7.com", "win88.com"])
 
 
 class TestDossierScoringAndBuilder(unittest.TestCase):
@@ -166,6 +189,54 @@ class TestDossierScoringAndBuilder(unittest.TestCase):
             self.assertEqual(set(zf.namelist()), {"claims.json", "dossier.pdf", "seed-metadata.txt"})
             parsed = json.loads(zf.read("claims.json").decode("utf-8"))
             self.assertEqual(parsed["seed_domain"], "contoh-slot123.xyz")
+
+    def test_rejects_subdomain_cluster_weak_sig2_and_numberless_ai_payments(self) -> None:
+        now_iso = datetime.now(WIB_TZ).isoformat(timespec="seconds")
+        sub = {
+            "id": 99,
+            "submission_code": "SUB-000099",
+            "seed_domain": "coktogelindo.com",
+            "category_claim": "judol",
+            "found_at": now_iso,
+            "cluster_domains": ["www.coktogelindo.com", "www.www.coktogelindo.com"],
+            "evidence_json": {
+                "seed_domain": "coktogelindo.com",
+                "http_status": 200,
+                "signal_classes": ["ikon_favicon", "infrastruktur_lemah"],
+                "strong_signal_classes": ["ikon_favicon"],
+                "payments": {"banks": [], "ewallets": [], "qris_nmid": [], "va_prefixes": []},
+                "ai_analysis": {
+                    "payment_findings": [
+                        {
+                            "method": "Bank",
+                            "detail": "Deposit via BCA, BRI, BNI",
+                            "note": "Situs tidak menyediakan nomor rekening, hanya status ketersediaan.",
+                        },
+                        {
+                            "method": "QRIS",
+                            "detail": "Deposit via QRIS",
+                            "note": "Situs tidak menyediakan detail QR.",
+                        },
+                    ]
+                },
+            },
+        }
+        claims_doc, _sections, score = build_claims_and_sections(sub)
+        codes = [c["item_code"] for c in claims_doc["claims"]]
+        self.assertEqual(claims_doc["cluster_claim"], [])
+        self.assertNotIn("KLASTER_SIG1", codes)
+        self.assertNotIn("KLASTER_SIG2", codes)
+        self.assertNotIn("KLASTER_3", codes)
+        self.assertNotIn("PAY_BANK", codes)
+        self.assertNotIn("PAY_QRIS", codes)
+        self.assertEqual(score["capped_score"], 1)  # Only EVID_BASIC
+
+        # When 1 real external domain exists but only 1 strong class + weak infra, KLASTER_SIG2 must still be blocked
+        sub["cluster_domains"] = ["coktogel2.com"]
+        claims_sig1, _s2, _sc2 = build_claims_and_sections(sub)
+        codes_sig1 = [c["item_code"] for c in claims_sig1["claims"]]
+        self.assertIn("KLASTER_SIG1", codes_sig1)
+        self.assertNotIn("KLASTER_SIG2", codes_sig1)
 
 
 class TestSubmissionsApi(unittest.TestCase):
