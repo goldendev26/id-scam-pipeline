@@ -22,6 +22,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from src.dns_pivot import split_domain_stem_and_tld
 from src.verify import add_url_timestamp_bar, compress_jpeg_to_limit, extract_clean_text
 
 WIB_TZ = timezone(timedelta(hours=7))
@@ -61,6 +62,43 @@ _QRIS_NMID_RE = re.compile(r"\b(ID\d{13,18})\b")
 _VA_PREFIX_RE = re.compile(r"\b(3901|8808|80777|70001|89508|12208|008|88810)\d{6,14}\b")
 _ALT_LINK_PATH_RE = re.compile(r"(alternatif|mirror|link-alt|rtp|daftar|login)", re.IGNORECASE)
 _DEPOSIT_PATH_RE = re.compile(r"(deposit|depo|bank|transaksi|payment|qris)", re.IGNORECASE)
+_URL_HOST_IN_TEXT_RE = re.compile(r"https?://([a-z0-9.-]+\.[a-z]{2,})", re.IGNORECASE)
+_BARE_DOMAIN_IN_TEXT_RE = re.compile(r"\b([a-z0-9-]+\.(?:com|net|org|xyz|id|my\.id|site|online|vip|live|bet|shop|pro|top|co|asia|club|info))\b", re.IGNORECASE)
+_ICON_HREF_RE = re.compile(r'<link[^>]+rel=["\'](?:shortcut\s+)?icon["\'][^>]+href=["\']([^"\']+)["\']', re.IGNORECASE)
+
+
+def strip_www_prefix(host: str) -> str:
+    """Strip one or more leading `www.` labels without touching letters like `w` in `win88.com`."""
+    clean = (host or "").strip().lower().rstrip(".")
+    while clean.startswith("www."):
+        clean = clean[4:]
+    return clean
+
+
+def registered_domain(host: str) -> str:
+    """Reduce a hostname (e.g. `sub.slot123.my.id`) to its registered domain (`eTLD+1`)."""
+    clean = strip_www_prefix(host)
+    if not clean or "." not in clean:
+        return clean
+    _prefix, stem, tld = split_domain_stem_and_tld(clean)
+    return f"{stem}.{tld}" if tld else clean
+
+
+def deduplicate_cluster_domains(domains: Sequence[str], seed_domain: str) -> list[str]:
+    """Group cluster candidates by eTLD+1 and drop any subdomain of `seed_domain`."""
+    seed_reg = registered_domain(seed_domain)
+    seen_reg: set[str] = {seed_reg} if seed_reg else set()
+    out: list[str] = []
+    for raw in domains:
+        clean = strip_www_prefix(str(raw or ""))
+        if not clean or not _DOMAIN_RE.match(clean):
+            continue
+        reg = registered_domain(clean)
+        if not reg or reg in seen_reg:
+            continue
+        seen_reg.add(reg)
+        out.append(reg)
+    return sorted(out)
 
 
 def normalize_seed_domain(raw: str) -> str:
@@ -71,9 +109,7 @@ def normalize_seed_domain(raw: str) -> str:
     if "://" not in text:
         text = "https://" + text
     parts = urlsplit(text)
-    host = (parts.hostname or "").strip().lower().rstrip(".")
-    if host.startswith("www."):
-        host = host[4:]
+    host = strip_www_prefix(parts.hostname or "")
     if not host or not _DOMAIN_RE.match(host):
         raise ValueError(f"Format seed_domain tidak valid: {raw!r}")
     return host
@@ -196,34 +232,60 @@ def extract_payment_signals(text: str) -> dict[str, Any]:
     }
 
 
-def extract_candidate_links(html: str, base_url: str, seed_domain: str) -> dict[str, list[str]]:
-    """Find external mirror domains and internal deposit/alt-link candidate paths."""
+_MIRROR_HOST_KEYWORDS = (
+    "slot", "gacor", "togel", "bet", "win", "hoki", "jp", "rtp", "casino", "poker", "maxwin",
+)
+
+
+def extract_candidate_links(
+    html: str,
+    base_url: str,
+    seed_domain: str,
+    clean_text: str = "",
+) -> dict[str, list[str]]:
+    """Find external mirror domains (eTLD+1) and internal deposit/alt-link candidate paths."""
     hrefs = re.findall(r'href=["\']([^"\'#]+)["\']', html or "", re.IGNORECASE)
     alt_pages: list[str] = []
     deposit_pages: list[str] = []
-    external_mirrors: set[str] = set()
+    raw_external: list[str] = []
+
+    seed_reg = registered_domain(seed_domain)
+    _prefix, seed_stem, _tld = split_domain_stem_and_tld(seed_reg)
+    stem_token = re.sub(r"[^a-z0-9]", "", seed_stem)
 
     for href in hrefs:
         abs_url = urljoin(base_url, href.strip())
         parts = urlsplit(abs_url)
         if parts.scheme not in ("http", "https"):
             continue
-        host = (parts.hostname or "").lower().lstrip("www.")
+        host = strip_www_prefix(parts.hostname or "")
         path = parts.path or "/"
-        if host == seed_domain:
+        if registered_domain(host) == seed_reg:
             if _ALT_LINK_PATH_RE.search(path) and abs_url not in alt_pages and len(alt_pages) < 3:
                 alt_pages.append(abs_url)
             if _DEPOSIT_PATH_RE.search(path) and abs_url not in deposit_pages and len(deposit_pages) < 3:
                 deposit_pages.append(abs_url)
         elif host and _DOMAIN_RE.match(host):
-            # Likely mirror if it shares stem keywords or sits on an alt-link anchor
-            if any(kw in host for kw in ("slot", "gacor", "togel", "bet", "win", "hoki", "jp", "rtp", "casino", "poker", "maxwin")):
-                external_mirrors.add(host)
+            if any(kw in host for kw in _MIRROR_HOST_KEYWORDS) or (len(stem_token) >= 4 and stem_token in host):
+                raw_external.append(host)
 
+    # Also capture mirror URLs/domains printed in rendered visible text (e.g. "Link Alternatif : https://...")
+    if clean_text:
+        for host_match in _URL_HOST_IN_TEXT_RE.findall(clean_text):
+            host = strip_www_prefix(host_match)
+            if host and (any(kw in host for kw in _MIRROR_HOST_KEYWORDS) or (len(stem_token) >= 4 and stem_token in host)):
+                raw_external.append(host)
+        if len(stem_token) >= 4:
+            for host_match in _BARE_DOMAIN_IN_TEXT_RE.findall(clean_text):
+                host = strip_www_prefix(host_match)
+                if host and stem_token in host:
+                    raw_external.append(host)
+
+    external_mirrors = deduplicate_cluster_domains(raw_external, seed_reg)[:15]
     return {
         "alt_pages": alt_pages,
         "deposit_pages": deposit_pages,
-        "external_mirrors": sorted(external_mirrors)[:15],
+        "external_mirrors": external_mirrors,
     }
 
 
@@ -304,15 +366,13 @@ async def _fetch_crtsh_sans(client: httpx.AsyncClient, seed_domain: str) -> list
         if resp.status_code != 200:
             return []
         rows = resp.json()
-        sans: set[str] = set()
-        for row in rows[:30]:
+        raw_sans: list[str] = []
+        for row in rows[:40]:
             for name in str(row.get("name_value") or "").splitlines():
-                clean = name.strip().lower().lstrip("*.")
-                if clean.startswith("www."):
-                    clean = clean[4:]
-                if clean and clean != seed_domain and _DOMAIN_RE.match(clean):
-                    sans.add(clean)
-        return sorted(sans)[:15]
+                clean = strip_www_prefix(name.strip().lower().lstrip("*."))
+                if clean and _DOMAIN_RE.match(clean):
+                    raw_sans.append(clean)
+        return deduplicate_cluster_domains(raw_sans, seed_domain)[:15]
     except Exception:
         return []
 
@@ -404,6 +464,7 @@ async def _capture_stamped_screenshots(urls_by_key: dict[str, str]) -> dict[str,
                         "http_status": res.http_status,
                         "page_title": res.page_title,
                         "clean_text": extract_clean_text(res.raw_html or "") if res.raw_html else "",
+                        "_raw_html": (res.raw_html or "")[:150_000],
                     }
             except Exception:
                 continue
@@ -459,13 +520,19 @@ async def collect_domain_evidence(
                 page_title = str(existing_url_row.get("page_title") or "")
                 clean_text = str(existing_url_row.get("clean_text") or "")
 
-        # 2. Favicon mmh3 hash
-        try:
-            fav_resp = await client.get(urljoin(final_url, "/favicon.ico"), timeout=5.0)
-            if fav_resp.status_code == 200 and fav_resp.content:
-                favicon_hash = favicon_mmh3_hash(fav_resp.content)
-        except Exception:
-            pass
+        # 2. Favicon mmh3 hash (/favicon.ico, then <link rel="icon"> fallback)
+        fav_candidates = [urljoin(final_url, "/favicon.ico")]
+        icon_match = _ICON_HREF_RE.search(html)
+        if icon_match:
+            fav_candidates.append(urljoin(final_url, icon_match.group(1).strip()))
+        for fav_url in fav_candidates:
+            try:
+                fav_resp = await client.get(fav_url, timeout=5.0)
+                if fav_resp.status_code == 200 and fav_resp.content:
+                    favicon_hash = favicon_mmh3_hash(fav_resp.content)
+                    break
+            except Exception:
+                continue
 
         dns_info, rdap_info, san_domains = await asyncio.gather(dns_task, rdap_task, crtsh_task)
 
@@ -476,11 +543,11 @@ async def collect_domain_evidence(
             else []
         )
 
-        # 4. Extract signals
+        # 4. Extract initial signals from static HTML + clean text
         trackers = extract_trackers(html)
         gambling = extract_gambling_elements(html, clean_text)
         legal = extract_legal_claims(clean_text, html)
-        links_found = extract_candidate_links(html, final_url, seed_domain)
+        links_found = extract_candidate_links(html, final_url, seed_domain, clean_text=clean_text)
         fingerprint = _detect_fingerprint(headers_dict, html)
 
         # 5. Deposit page text (public GET, no login)
@@ -495,7 +562,7 @@ async def collect_domain_evidence(
 
         payments = extract_payment_signals(f"{clean_text}\n{deposit_text}")
 
-    # 6. Screenshots with Pillow URL + WIB timestamp bar
+    # 6. Screenshots with Pillow URL + WIB timestamp bar (+ rendered DOM merge for JS/SPA sites)
     screenshots: dict[str, dict[str, Any]] = {}
     if include_browser:
         tools_used.append("Playwright")
@@ -505,24 +572,47 @@ async def collect_domain_evidence(
         if deposit_url and deposit_text:
             shot_targets["deposit"] = deposit_url
         screenshots = await _capture_stamped_screenshots(shot_targets)
-        if "home" in screenshots:
-            if not page_title and screenshots["home"].get("page_title"):
-                page_title = screenshots["home"]["page_title"]
-            if not clean_text and screenshots["home"].get("clean_text"):
-                clean_text = screenshots["home"]["clean_text"]
-            if http_status is None and screenshots["home"].get("http_status"):
-                http_status = screenshots["home"]["http_status"]
+        home_shot = screenshots.get("home") or {}
+        if home_shot:
+            if not page_title and home_shot.get("page_title"):
+                page_title = home_shot["page_title"]
+            if home_shot.get("clean_text") and len(home_shot["clean_text"]) > len(clean_text):
+                clean_text = home_shot["clean_text"]
+            if http_status is None and home_shot.get("http_status"):
+                http_status = home_shot["http_status"]
+            rendered_html = str(home_shot.pop("_raw_html", "") or "")
+            if rendered_html or home_shot.get("clean_text"):
+                combined_html = rendered_html or html
+                combined_text = f"{clean_text}\n{home_shot.get('clean_text') or ''}".strip()
+                trackers = extract_trackers(f"{html}\n{rendered_html}")
+                gambling = extract_gambling_elements(combined_html, combined_text)
+                legal = extract_legal_claims(combined_text, combined_html)
+                links_found = extract_candidate_links(
+                    f"{html}\n{rendered_html}",
+                    home_shot.get("url") or final_url,
+                    seed_domain,
+                    clean_text=combined_text,
+                )
+                fingerprint = _detect_fingerprint(headers_dict, combined_html)
+                payments = extract_payment_signals(f"{combined_text}\n{deposit_text}")
+        for shot_meta in screenshots.values():
+            shot_meta.pop("_raw_html", None)
 
-    # 7. Cluster domains & independent signal classes
-    cluster_domains = sorted(
-        {d for d in (san_domains + links_found["external_mirrors"]) if d and d != seed_domain}
+    # 7. Cluster domains (strict eTLD+1 dedup) & independent signal classes
+    cluster_domains = deduplicate_cluster_domains(
+        [*san_domains, *links_found["external_mirrors"]],
+        seed_domain,
     )[:20]
 
     signal_classes: list[str] = []
-    if favicon_hash is not None or trackers["ga4"] or trackers["gtm"] or trackers["adsense"] or trackers["meta_pixel"]:
-        signal_classes.append("konten_pelacak")
+    if favicon_hash is not None:
+        signal_classes.append("ikon_favicon")
+    if trackers["ga4"] or trackers["ua"] or trackers["gtm"] or trackers["adsense"] or trackers["meta_pixel"]:
+        signal_classes.append("pelacak_iklan")
     if san_domains:
         signal_classes.append("sertifikat_san")
+    if len(links_found["external_mirrors"]) >= 2:
+        signal_classes.append("tautan_mirror")
     if dns_info.get("NS") or dns_info.get("A"):
         signal_classes.append("infrastruktur_lemah")
     strong_signal_classes = [c for c in signal_classes if c != "infrastruktur_lemah"]
